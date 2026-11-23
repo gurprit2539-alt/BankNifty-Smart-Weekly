@@ -9,11 +9,11 @@ import warnings
 warnings.filterwarnings("ignore")
 
 # ==============================================================================
-# ⚙️ BANK NIFTY MASTER SETTINGS (V4.0)
+# ⚙️ BANK NIFTY MASTER SETTINGS (V4.1 - TWAP FIXED)
 # ==============================================================================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-MAX_TRADES_PER_DAY = 5  # बैंक निफ्टी में ओवरट्रेडिंग से बचने के लिए लिमिट 5
+MAX_TRADES_PER_DAY = 5
 
 SYMBOL = "^NSEBANK"
 TRADES_TAKEN_TODAY = 0
@@ -56,18 +56,21 @@ def scan_bank_nifty():
     now_ist = datetime.datetime.now(ist)
     
     if TRADES_TAKEN_TODAY >= MAX_TRADES_PER_DAY: return
-    print(f"\n🔓 SCANNING BANK NIFTY (V4.0) [{now_ist.strftime('%I:%M %p')}]")
+    print(f"\n🔓 SCANNING BANK NIFTY (V4.1) [{now_ist.strftime('%I:%M %p')}]")
 
-    # 🛑 EOD SHIELD (3:15 PM)
     if now_ist.time() >= datetime.time(15, 15):
         print(" 🛑 Hard EOD Shield Active. Banning new entries.")
         return
 
     try:
         bn_data = clean_df(yf.download(SYMBOL, period="5d", interval="5m", progress=False, threads=False))
-        daily = clean_df(yf.download(SYMBOL, period="2d", interval="1d", progress=False, threads=False))
-        
-        if bn_data.empty or len(bn_data) < 15 or daily.empty: return
+        if bn_data.empty or len(bn_data) < 15: return
+
+        # Timezone ko strictly IST mein convert karna
+        if bn_data.index.tz is None:
+            bn_data.index = bn_data.index.tz_localize("UTC").tz_convert(ist)
+        else:
+            bn_data.index = bn_data.index.tz_convert(ist)
 
         current_block = now_ist.replace(minute=(now_ist.minute // 5) * 5, second=0, microsecond=0)
         bn_data = bn_data[bn_data.index < current_block]
@@ -80,34 +83,33 @@ def scan_bank_nifty():
             day_low = to_float(today_data['Low'].min())
             daily_range = day_high - day_low
             if daily_range < 250.0:
-                print(f" 🔕 Filtered: Bank Nifty is choppy today (Range: {daily_range:.1f} pts). Need > 250 pts.")
+                print(f" 🔕 Filtered: Bank Nifty choppy (Range: {daily_range:.1f} pts). Need > 250 pts.")
                 return
 
-        # VWAP & EMA
+        # ✅ FIX: Volume 0 hone ki wajah se VWAP ki jagah TWAP (Session Avg Price)
         bn_data['Typ'] = (bn_data['High'] + bn_data['Low'] + bn_data['Close']) / 3
         bn_data['Date'] = bn_data.index.date
-        bn_data['PV'] = bn_data['Typ'] * bn_data['Volume']
-        bn_data['VWAP'] = bn_data.groupby('Date')['PV'].cumsum() / bn_data.groupby('Date')['Volume'].cumsum()
+        bn_data['TWAP'] = bn_data.groupby('Date')['Typ'].transform(lambda x: x.expanding().mean())
         bn_data['EMA_20'] = bn_data['Close'].ewm(span=20, adjust=False).mean()
 
         l_close = to_float(bn_data['Close'].iloc[-1])
         l_open = to_float(bn_data['Open'].iloc[-1])
         l_high = to_float(bn_data['High'].iloc[-1])
         l_low = to_float(bn_data['Low'].iloc[-1])
-        l_vwap = to_float(bn_data['VWAP'].iloc[-1])
+        l_twap = to_float(bn_data['TWAP'].iloc[-1])
         l_ema = to_float(bn_data['EMA_20'].iloc[-1])
 
-        # 🛡️ STRICT WICK FILTER (Operator Trap Blocker - 1.0x Ratio)
+        # 🛡️ STRICT WICK FILTER
         body = abs(l_close - l_open)
         u_wick = l_high - max(l_open, l_close)
         l_wick = min(l_open, l_close) - l_low
-        ce_wick_safe = bool(u_wick <= (body * 1.0)) # 1.2 से घटाकर 1.0 कर दिया
+        ce_wick_safe = bool(u_wick <= (body * 1.0))
         pe_wick_safe = bool(l_wick <= (body * 1.0))
 
-        # 🛡️ FOMO SHIELD (Max 150 pts from EMA)
+        # 🛡️ FOMO SHIELD
         dist_ema = abs(l_close - l_ema)
         fomo_safe = bool(dist_ema <= 150.0)
-        min_dist_passed = bool(abs(l_close - l_vwap) >= 10.0)
+        min_dist_passed = bool(abs(l_close - l_twap) >= 10.0)
 
         ema_now = to_float(bn_data['EMA_20'].iloc[-1])
         ema_3_ago = to_float(bn_data['EMA_20'].iloc[-4])
@@ -115,7 +117,7 @@ def scan_bank_nifty():
 
         signal, logic_str = None, ""
 
-        if l_close > l_vwap and l_close > l_ema:
+        if l_close > l_twap and l_close > l_ema:
             if not ce_wick_safe: print(" 🛡️ Wick Trap Rejected CE.")
             elif not fomo_safe: print(f" 🛡️ FOMO Trap: {dist_ema:.1f} pts from EMA.")
             elif slope < 2.0: print(" 🛡️ Slope too weak for CE.")
@@ -123,7 +125,7 @@ def scan_bank_nifty():
                 signal = "CE"
                 logic_str = f"Bullish Breakout (Slope: +{slope:.1f}) + 250pt Range Cleared"
 
-        elif l_close < l_vwap and l_close < l_ema:
+        elif l_close < l_twap and l_close < l_ema:
             if not pe_wick_safe: print(" 🛡️ Wick Trap Rejected PE.")
             elif not fomo_safe: print(f" 🛡️ FOMO Trap: {dist_ema:.1f} pts from EMA.")
             elif slope > -2.0: print(" 🛡️ Slope too weak for PE.")
@@ -138,18 +140,17 @@ def scan_bank_nifty():
             LAST_SIGNAL = signal
             TRADES_TAKEN_TODAY += 1
             
-            # 🎯 DEEP ITM STRIKE CALCULATION (+/- 200 Points)
             atm_strike = round(l_close / 100) * 100
             final_strike = atm_strike - 200 if signal == "CE" else atm_strike + 200
             
-            msg = (f"*👑 BANK NIFTY ULTRA V4.0*\n\n"
+            msg = (f"*👑 BANK NIFTY ULTRA V4.1*\n\n"
                    f"⚡ Action: *BUY {signal}*\n"
                    f"📌 Strike: BANKNIFTY {final_strike} {signal} (Deep ITM)\n"
                    f"📉 Spot CMP: ₹{l_close:.2f}\n\n"
                    f"🧠 Logic: {logic_str}\n"
                    f"🛡️ Filters: Strict Wick Block + FOMO Shield Passed\n"
                    f"📊 Quota: {TRADES_TAKEN_TODAY}/{MAX_TRADES_PER_DAY}\n\n"
-                   f"👉 Execute Quick Scalp. Strict SL below VWAP!")
+                   f"👉 Execute Quick Scalp. Strict SL below TWAP/EMA!")
             
             print(f" 🟢 🔥 BN SIGNAL SENT: {signal}")
             send_telegram_msg(msg)
@@ -158,8 +159,8 @@ def scan_bank_nifty():
         print(f" 🔴 Error processing Bank Nifty: {e}")
 
 if __name__ == "__main__":
-    print("🚀 BANK NIFTY V4.0 ENGINE ONLINE")
-    send_telegram_msg("🟢 *BANK NIFTY V4.0 ACTIVE*\nStrict Operator Trap & ITM Shields Enabled!")
+    print("🚀 BANK NIFTY V4.1 ENGINE ONLINE")
+    send_telegram_msg("🟢 *BANK NIFTY V4.1 ACTIVE*\nTWAP Fix & Strict Operator Trap Shields Enabled!")
     
     while True:
         ist = pytz.timezone("Asia/Kolkata")
