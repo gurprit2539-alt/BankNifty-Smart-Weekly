@@ -2,7 +2,6 @@
 import datetime as dt
 import json
 import os
-import time
 import warnings
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -16,6 +15,7 @@ warnings.filterwarnings("ignore")
 # ============================================================
 # BANK NIFTY ULTRA V4.2 - MANUAL OPTIONS BUYING EDITION
 # NO BROKER API | NO OPTION DATA API | NO AUTO ORDERS
+# GITHUB ACTIONS - ONE SCAN PER RUN
 # ============================================================
 
 VERSION = "BANK NIFTY ULTRA V4.2"
@@ -63,8 +63,7 @@ MIN_BODY_ATR = 0.15
 TARGET_R_MULTIPLE = 1.50
 STOP_BUFFER_ATR = 0.20
 
-# Bank Nifty strike interval assumption.
-# Verify the actual listed strikes in Groww before trading.
+# Verify actual listed strikes in Groww.
 STRIKE_INTERVAL = 100
 ITM_OFFSET = 100
 
@@ -172,8 +171,8 @@ def clean_df(df):
     df = df[~df.index.duplicated(keep="last")].sort_index()
 
     if df.index.tz is None:
-        # Yahoo's India index data is expected in IST when naive.
-        # If Yahoo changes its timestamp convention, verify this.
+        # Assumes Yahoo's naive timestamps are IST.
+        # Verify actual timestamp convention in Actions logs.
         df.index = df.index.tz_localize(IST)
     else:
         df.index = df.index.tz_convert(IST)
@@ -327,7 +326,7 @@ def download_banknifty():
 
         now = dt.datetime.now(IST)
 
-        # Exclude the currently forming 5-minute candle.
+        # Exclude currently forming 5-minute candle.
         current_block = now.replace(
             minute=(now.minute // 5) * 5,
             second=0,
@@ -376,7 +375,7 @@ def find_breakout_retest(df, direction):
     if atr <= 0:
         return None
 
-    # Search for a breakout in the previous 1-3 candles.
+    # Search for a breakout in previous candles.
     start = max(BREAKOUT_LOOKBACK, len(df) - 4)
     end = len(df) - 1
 
@@ -736,7 +735,7 @@ def scan_bank_nifty():
         return
 
     print(
-        f"\n🔓 SCANNING BANK NIFTY V4.2 "
+        f"\nSCANNING BANK NIFTY V4.2 "
         f"[{now.strftime('%d-%m-%Y %I:%M:%S %p')}]"
     )
 
@@ -758,7 +757,7 @@ def scan_bank_nifty():
 
     print(f"Signal found: BUY {signal['direction']}")
 
-    # Only update state after Telegram confirms delivery.
+    # Update state only after Telegram confirms delivery.
     sent = send_telegram_msg(message)
 
     if sent:
@@ -778,70 +777,29 @@ def scan_bank_nifty():
         print("Alert not delivered. State not updated.")
 
 
-# ---------------- MAIN LOOP ----------------
-
-def seconds_to_next_scan(now):
-    next_minute = (
-        (now.minute // SCAN_INTERVAL_MINUTES) + 1
-    ) * SCAN_INTERVAL_MINUTES
-
-    if next_minute >= 60:
-        next_scan = (
-            now.replace(second=15, microsecond=0)
-            + dt.timedelta(hours=1)
-        ).replace(minute=0)
-    else:
-        next_scan = now.replace(
-            minute=next_minute,
-            second=15,
-            microsecond=0
-        )
-
-    return max(10, (next_scan - now).total_seconds())
-
+# ============================================================
+# MAIN EXECUTION - ONE SCAN PER GITHUB ACTIONS RUN
+# ============================================================
 
 if __name__ == "__main__":
 
     print("=" * 60)
     print(f"{VERSION} ENGINE ONLINE")
     print("MANUAL EXECUTION ONLY - NO BROKER API")
+    print("ONE SCAN PER GITHUB ACTIONS RUN")
     print("=" * 60)
 
-    send_telegram_msg(
-        f"🟢 <b>{VERSION} ACTIVE</b>\n"
-        f"Manual option verification enabled.\n"
-        f"No broker API. No automatic orders."
-    )
+    now = dt.datetime.now(IST)
 
-    while True:
-        try:
-            now = dt.datetime.now(IST)
+    daily_reset(now)
 
-            daily_reset(now)
+    if now.weekday() >= 5:
+        print("Weekend. Scanner stopped.")
 
-            if now.weekday() >= 5:
-                print("Weekend break.")
-                time.sleep(3600)
-                continue
+    elif now.time() < SCAN_START or now.time() >= ENTRY_CUTOFF:
+        print("Outside trading entry window. Scanner stopped.")
 
-            if now.time() >= MARKET_CLOSE:
-                print("Market closed. Waiting for next day.")
-                time.sleep(300)
-                continue
+    else:
+        scan_bank_nifty()
 
-            if now.time() < SCAN_START:
-                time.sleep(60)
-                continue
-
-            scan_bank_nifty()
-
-            now = dt.datetime.now(IST)
-            time.sleep(seconds_to_next_scan(now))
-
-        except KeyboardInterrupt:
-            print("Scanner stopped manually.")
-            break
-
-        except Exception as exc:
-            print(f"Main loop error: {exc}")
-            time.sleep(30)
+    print("V4.2 scan completed.")
