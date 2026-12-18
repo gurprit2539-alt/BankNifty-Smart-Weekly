@@ -1,7 +1,7 @@
-
 import datetime as dt
 import json
 import os
+import time
 import warnings
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -14,8 +14,8 @@ warnings.filterwarnings("ignore")
 
 # ============================================================
 # BANK NIFTY ULTRA V4.2 - MANUAL OPTIONS BUYING EDITION
+# CONTINUOUS LOOP | MANUAL START | AUTO STOP AT 15:15 IST
 # NO BROKER API | NO OPTION DATA API | NO AUTO ORDERS
-# GITHUB ACTIONS - ONE SCAN PER RUN
 # ============================================================
 
 VERSION = "BANK NIFTY ULTRA V4.2"
@@ -33,7 +33,6 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 MAX_ALERTS_PER_DAY = 5
 SCAN_INTERVAL_MINUTES = 5
 ENTRY_CUTOFF = dt.time(15, 15)
-MARKET_OPEN = dt.time(9, 15)
 SCAN_START = dt.time(9, 30)
 MARKET_CLOSE = dt.time(15, 30)
 
@@ -63,7 +62,7 @@ MIN_BODY_ATR = 0.15
 TARGET_R_MULTIPLE = 1.50
 STOP_BUFFER_ATR = 0.20
 
-# Verify actual listed strikes in Groww.
+# Verify actual listed strikes in Groww before trading.
 STRIKE_INTERVAL = 100
 ITM_OFFSET = 100
 
@@ -199,7 +198,6 @@ def add_indicators(df):
     low = df["Low"]
     close = df["Close"]
 
-    # EMA
     df["EMA20"] = close.ewm(
         span=20, adjust=False
     ).mean()
@@ -210,7 +208,6 @@ def add_indicators(df):
 
     # RSI - Wilder smoothing
     delta = close.diff()
-
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
@@ -281,7 +278,6 @@ def add_indicators(df):
     )
 
     di_sum = (plus_di + minus_di).replace(0, float("nan"))
-
     dx = 100 * (plus_di - minus_di).abs() / di_sum
 
     df["PLUS_DI"] = plus_di
@@ -293,8 +289,7 @@ def add_indicators(df):
         min_periods=ADX_PERIOD
     ).mean()
 
-    # Session average price (equal weight per candle).
-    # This is NOT true volume-weighted VWAP.
+    # Equal-weight session average; NOT true VWAP.
     typical = (high + low + close) / 3
     session_date = pd.Series(df.index.date, index=df.index)
 
@@ -326,7 +321,7 @@ def download_banknifty():
 
         now = dt.datetime.now(IST)
 
-        # Exclude currently forming 5-minute candle.
+        # Exclude the currently forming 5-minute candle.
         current_block = now.replace(
             minute=(now.minute // 5) * 5,
             second=0,
@@ -369,13 +364,11 @@ def find_breakout_retest(df, direction):
         return None
 
     latest = df.iloc[-1]
-
     atr = get_float(latest["ATR"])
 
     if atr <= 0:
         return None
 
-    # Search for a breakout in previous candles.
     start = max(BREAKOUT_LOOKBACK, len(df) - 4)
     end = len(df) - 1
 
@@ -482,8 +475,6 @@ def evaluate_signal(df):
     slope_reference = df.iloc[-4]
 
     close = get_float(row["Close"])
-    op = get_float(row["Open"])
-
     ema20 = get_float(row["EMA20"])
     ema50 = get_float(row["EMA50"])
 
@@ -519,7 +510,11 @@ def evaluate_signal(df):
     ema_distance = abs(close - ema20)
 
     if ema_distance > MAX_EMA_DISTANCE_ATR * atr:
-        print("Filtered: FOMO / overextension.")
+        print(
+            f"Filtered: FOMO / overextension. "
+            f"Distance={ema_distance:.2f}, "
+            f"Allowed={MAX_EMA_DISTANCE_ATR * atr:.2f}"
+        )
         return None
 
     # ---------- CALL CONDITIONS ----------
@@ -544,7 +539,6 @@ def evaluate_signal(df):
 
         entry = close
         stop = get_float(row["Low"]) - STOP_BUFFER_ATR * atr
-
         risk = entry - stop
 
         if risk <= 0:
@@ -591,7 +585,6 @@ def evaluate_signal(df):
 
         entry = close
         stop = get_float(row["High"]) + STOP_BUFFER_ATR * atr
-
         risk = stop - entry
 
         if risk <= 0:
@@ -644,7 +637,6 @@ def build_alert(signal):
     spot = signal["spot"]
 
     atm, itm = get_strike_suggestion(spot, direction)
-
     option_name = "CALL" if direction == "CE" else "PUT"
 
     return (
@@ -686,8 +678,6 @@ def build_alert(signal):
 # ---------------- DUPLICATE / COOLDOWN ----------------
 
 def signal_allowed(signal, now):
-    global STATE
-
     candle_time = signal["candle_time"]
     direction = signal["direction"]
 
@@ -697,7 +687,7 @@ def signal_allowed(signal, now):
         print("Duplicate candle signal blocked.")
         return False
 
-    # Same direction cooldown: 20 minutes.
+    # Same-direction cooldown: 20 minutes.
     previous_time = STATE.get("last_signal_time", "")
     previous_direction = STATE.get("last_signal", "").split("|")[0]
 
@@ -754,7 +744,6 @@ def scan_bank_nifty():
         return
 
     message = build_alert(signal)
-
     print(f"Signal found: BUY {signal['direction']}")
 
     # Update state only after Telegram confirms delivery.
@@ -777,29 +766,93 @@ def scan_bank_nifty():
         print("Alert not delivered. State not updated.")
 
 
-# ============================================================
-# MAIN EXECUTION - ONE SCAN PER GITHUB ACTIONS RUN
-# ============================================================
+# ---------------- CONTINUOUS LOOP HELPERS ----------------
 
-if __name__ == "__main__":
+def seconds_to_next_scan(now):
+    """Wait until the next 5-minute clock boundary, plus 10 seconds."""
 
+    next_minute = (
+        (now.minute // SCAN_INTERVAL_MINUTES) + 1
+    ) * SCAN_INTERVAL_MINUTES
+
+    if next_minute >= 60:
+        next_scan = (
+            now.replace(minute=0, second=10, microsecond=0)
+            + dt.timedelta(hours=1)
+        )
+    else:
+        next_scan = now.replace(
+            minute=next_minute,
+            second=10,
+            microsecond=0
+        )
+
+    return max(1, (next_scan - now).total_seconds()), next_scan
+
+
+def run_continuous_scanner():
     print("=" * 60)
     print(f"{VERSION} ENGINE ONLINE")
+    print("MANUAL START - CONTINUOUS 5-MINUTE SCANNING")
     print("MANUAL EXECUTION ONLY - NO BROKER API")
-    print("ONE SCAN PER GITHUB ACTIONS RUN")
+    print("AUTO STOP AT 03:15 PM IST")
     print("=" * 60)
 
-    now = dt.datetime.now(IST)
+    while True:
+        now = dt.datetime.now(IST)
+        daily_reset(now)
 
-    daily_reset(now)
+        if now.weekday() >= 5:
+            print("Weekend. Scanner stopped.")
+            break
 
-    if now.weekday() >= 5:
-        print("Weekend. Scanner stopped.")
+        if now.time() >= ENTRY_CUTOFF:
+            print("15:15 IST reached. Scanner stopped for today.")
+            break
 
-    elif now.time() < SCAN_START or now.time() >= ENTRY_CUTOFF:
-        print("Outside trading entry window. Scanner stopped.")
+        if now.time() < SCAN_START:
+            start_time = now.replace(
+                hour=SCAN_START.hour,
+                minute=SCAN_START.minute,
+                second=0,
+                microsecond=0
+            )
+            wait_seconds = max(1, (start_time - now).total_seconds())
 
-    else:
-        scan_bank_nifty()
+            print(
+                f"Waiting for market scan start at "
+                f"{SCAN_START.strftime('%H:%M')} IST."
+            )
+            time.sleep(min(wait_seconds, 30))
+            continue
 
-    print("V4.2 scan completed.")
+        try:
+            scan_bank_nifty()
+        except Exception as exc:
+            print(f"Unexpected scan error: {exc}")
+
+        now = dt.datetime.now(IST)
+
+        if now.time() >= ENTRY_CUTOFF:
+            print("15:15 IST reached. Scanner stopped for today.")
+            break
+
+        wait_seconds, next_scan = seconds_to_next_scan(now)
+
+        print(
+            f"Next scan scheduled around "
+            f"{next_scan.strftime('%I:%M:%S %p')} IST."
+        )
+
+        time.sleep(wait_seconds)
+
+    print("BANK NIFTY V4.2 continuous session completed.")
+
+
+# ---------------- MAIN ----------------
+
+if __name__ == "__main__":
+    try:
+        run_continuous_scanner()
+    except KeyboardInterrupt:
+        print("Scanner stopped manually by user.")
