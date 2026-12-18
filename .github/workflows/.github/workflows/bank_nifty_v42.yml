@@ -1,25 +1,21 @@
 
-name: BANK NIFTY ULTRA V4.2
+name: BANK NIFTY ULTRA V4.2 - CONTINUOUS
 
 on:
   workflow_dispatch:
-  schedule:
-    # Every 5 minutes, Monday to Friday.
-    # UTC 04:00-09:55 = IST 09:30-15:25.
-    - cron: "*/5 4-9 * * 1-5"
 
 permissions:
   contents: read
-  actions: read
 
+# Prevent two scanners from running simultaneously.
 concurrency:
-  group: bank-nifty-v42-scanner
-  cancel-in-progress: false
+  group: bank-nifty-v42-continuous
+  cancel-in-progress: true
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
@@ -32,33 +28,13 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      - name: Restore previous scanner state
-        uses: dawidd6/action-download-artifact@v6
-        continue-on-error: true
-        with:
-          workflow: bank_nifty_v42.yml
-          workflow_conclusion: success
-          branch: main
-          name: banknifty-v42-state
-          path: .
-          if_no_artifact_found: warn
-
-      - name: Install requirements
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Bank Nifty scanner
+      - name: Run continuous Bank Nifty scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python main.py
-
-      - name: Save scanner state
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: banknifty-v42-state
-          path: banknifty_v42_state.json
-          if-no-files-found: ignore
-          retention-days: 7
+        run: python -u main.py
